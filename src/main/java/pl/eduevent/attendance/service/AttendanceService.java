@@ -24,20 +24,25 @@ import pl.eduevent.event.dto.EventResponse;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.LocalDateTime;
-import java.util.*;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
 public class AttendanceService implements IAttendanceService {
+    private static final SecureRandom RANDOM = new SecureRandom();
+
     private final AttendanceRepository attendanceRepository;
     private final AttendanceUserClient attendanceUserClient;
     private final QrCodeRepository qrCodeRepository;
     private final AttendanceRegistrationClient attendanceRegistrationClient;
     private final EventModuleApi eventModuleApi;
     private final Clock clock;
-    private static final SecureRandom random = new SecureRandom();
 
     private record EventAttendanceData(
             List<UUID> participantIds,
@@ -52,10 +57,7 @@ public class AttendanceService implements IAttendanceService {
             return new EventAttendanceData(List.of(), Map.of());
         }
 
-        Map<UUID, String> displayNames = attendanceUserClient.getDisplayNames(Set.copyOf(participantIds));
-        Map<UUID, AttendanceStatus> statuses = attendanceRepository.findByEventId(eventId).stream()
-                .collect(Collectors.toMap(Attendance::getParticipantId, Attendance::getStatus));
-        return new EventAttendanceData(participantIds, statuses);
+        return new EventAttendanceData(participantIds, findAttendanceStatuses(eventId));
     }
 
     @Override
@@ -108,43 +110,42 @@ public class AttendanceService implements IAttendanceService {
 
     @Override
     @Transactional
-    public QrCodeView generateQrCode(@NonNull UUID eventID, @NonNull LocalDateTime expiresAt) {
-        requireEventOwnerRole(eventID);
+    public QrCodeView generateQrCode(@NonNull UUID eventId, @NonNull LocalDateTime expiresAt) {
+        requireEventOwnerRole(eventId);
         if (!expiresAt.isAfter(LocalDateTime.now(clock))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Czas zakończenia jest przeszły");
         }
         String token = generateToken();
-        AttendanceQrCode code = new AttendanceQrCode(eventID, token, LocalDateTime.now(clock));
+        AttendanceQrCode code = new AttendanceQrCode(eventId, token, LocalDateTime.now(clock));
         code.setExpiresAt(expiresAt);
         AttendanceQrCode saved = qrCodeRepository.save(code);
         return new QrCodeView(saved.getEventID(), saved.getToken(), saved.getExpiresAt());
     }
 
     private String generateToken() {
-        byte bytes[] = new byte[32];
-        random.nextBytes(bytes);
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
     @Override
     @Transactional
     public void confirmAttendance(String token) {
-        UUID participantID = attendanceUserClient.getCurrentUserId()
+        UUID participantId = attendanceUserClient.getCurrentUserId()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Zaloguj się"));
         AttendanceQrCode code = qrCodeRepository.findByToken(token)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Nieprawidłowy kod QR"));
         if (!code.isValidAt(LocalDateTime.now(clock))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Token jest nieważny");
         }
-        if (!attendanceRegistrationClient.lockConfirmedRegistration(code.getEventID(), participantID)) {
+        if (!attendanceRegistrationClient.lockConfirmedRegistration(code.getEventID(), participantId)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Uczestnik nie jest na liście głównej wydarzenia.");
         }
-        Attendance attendance = attendanceRepository.findByEventAndParticipant(code.getEventID(), participantID)
-                .orElseGet(() -> new Attendance(code.getEventID(), participantID));
-        attendance.changeStatus(AttendanceStatus.OBECNY, participantID, clock.instant());
+        Attendance attendance = attendanceRepository.findByEventAndParticipant(code.getEventID(), participantId)
+                .orElseGet(() -> new Attendance(code.getEventID(), participantId));
+        attendance.changeStatus(AttendanceStatus.OBECNY, participantId, clock.instant());
         attendance.setConfirmationMethod("QR");
         attendanceRepository.save(attendance);
-
     }
 
     @Override
